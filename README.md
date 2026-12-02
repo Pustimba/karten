@@ -434,6 +434,8 @@ uv run zugbindung db-bauen
 
 Neue Tage werden geladen, alte aus dem 31-Tage-Fenster gelöscht, schon geparste Tage übersprungen.
 
+**Automatisch (macOS):** `Start-Mac-Aktuell.command` prüft beim Doppelklick, ob der letzte Datentag älter als eine Woche ist, ruft dann `db-bauen` auf und startet anschließend die App. Die Datei lässt sich auch auf den Schreibtisch kopieren; sie sucht das Projekt dann unter `~/karten`.
+
 ---
 
 ## 13. Optional: delay_bahn-Weboberfläche mit Schalter für langsame Verbindungen
