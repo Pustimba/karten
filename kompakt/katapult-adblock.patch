@@ -1,0 +1,274 @@
+diff --git a/app/build.gradle.kts b/app/build.gradle.kts
+index 4689ae8..a0e1b35 100644
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -20,7 +20,7 @@ android {
+         minSdk = 30
+         targetSdk = 36
+         versionCode = 8
+-        versionName = "1.7"
++        versionName = "1.7-adblock.3"
+ 
+         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+     }
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 69a5757..983206f 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -7,6 +7,8 @@
+         tools:ignore="QueryAllPackagesPermission" />
+     <uses-permission android:name="android.permission.WRITE_SETTINGS"
+         tools:ignore="ProtectedPermissions" />
++    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"
++        tools:ignore="ProtectedPermissions" />
+     <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+     <uses-permission android:name="android.permission.READ_CALL_LOG" />
+     <uses-permission android:name="android.permission.WRITE_CALL_LOG" />
+diff --git a/app/src/main/java/com/gezimos/katapult/MainViewModel.kt b/app/src/main/java/com/gezimos/katapult/MainViewModel.kt
+index 2dd3b4b..da92e1b 100644
+--- a/app/src/main/java/com/gezimos/katapult/MainViewModel.kt
++++ b/app/src/main/java/com/gezimos/katapult/MainViewModel.kt
+@@ -67,9 +67,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
+ 
+     val prefs = PrefsManager(application)
+ 
+-    var screen by mutableStateOf(if (prefs.onboardingComplete) Screen.HOME else Screen.ONBOARDING)
++    private var _screen by mutableStateOf(if (prefs.onboardingComplete) Screen.HOME else Screen.ONBOARDING)
++    var screen: Screen
++        get() = _screen
++        set(value) {
++            _screen = value
++            com.gezimos.katapult.lockscreen.LockscreenWidgetService.onHomeScreenVisible(value == Screen.HOME)
++        }
+     var shortcutRefresh by mutableIntStateOf(0)
+-    var contextMenuApp by mutableStateOf<AppModel?>(null)
++    private var _contextMenuApp by mutableStateOf<AppModel?>(null)
++    var contextMenuApp: AppModel?
++        get() = _contextMenuApp
++        set(value) {
++            if (value != null && !com.gezimos.katapult.util.AdbLock.isUnlocked(ctx)) return
++            _contextMenuApp = value
++        }
+     var showRenameDialog by mutableStateOf(false)
+     var reorderMode by mutableStateOf(false)
+     var reorderHighlightIndex by mutableIntStateOf(-1)
+@@ -541,6 +553,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
+     }
+ 
+     fun navigateTo(target: Screen) {
++        if (target == Screen.SETTINGS && !com.gezimos.katapult.util.AdbLock.isUnlocked(ctx)) return
+         if (reorderMode) finishReorder()
+         openFolder = null
+         folderFromHome = false
+@@ -852,6 +865,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
+         directBadgeHelper?.clearMissedCalls()
+     }
+ 
++    /** Clears the badge of [pkg]; for the Mudita dialer this clears missed calls. */
++    fun clearBadgeFor(pkg: String) {
++        if (DeviceHelper.isMuditaKompakt() &&
++            pkg == com.gezimos.katapult.service.DirectBadgeHelper.MUDITA_DIAL
++        ) {
++            if (canWriteCallLog()) clearMissedCalls()
++        } else {
++            clearNotificationsFor(pkg)
++        }
++    }
++
+     private val audioHelper get() = AudioWidgetHelper.getInstance(ctx)
+ 
+     fun mediaPlayPause() { audioHelper.playPause() }
+diff --git a/app/src/main/java/com/gezimos/katapult/lockscreen/LockscreenWidgetService.kt b/app/src/main/java/com/gezimos/katapult/lockscreen/LockscreenWidgetService.kt
+index 1ea077f..a77590e 100644
+--- a/app/src/main/java/com/gezimos/katapult/lockscreen/LockscreenWidgetService.kt
++++ b/app/src/main/java/com/gezimos/katapult/lockscreen/LockscreenWidgetService.kt
+@@ -133,7 +133,21 @@ class LockscreenWidgetService :
+          * clock; leaving the launcher removes it.
+          */
+         fun onLauncherForeground(foreground: Boolean) {
+-            launcherForeground = foreground
++            launcherStarted = foreground
++            if (foreground) {
++                launcherForeground = true
++            } else if (!screenOffOrLocked()) {
++                launcherForeground = false
++            }
++            // Screen off / keyguard: keep the cover so unlocking back to the home
++            // screen does not flash the status bar clock. onUserPresent() cleans up
++            // if the launcher does not come back after unlock.
++            refreshClockCover()
++        }
++
++        /** Big home clock visible: only the HOME screen shows it. */
++        fun onHomeScreenVisible(visible: Boolean) {
++            homeScreenVisible = visible
+             refreshClockCover()
+         }
+ 
+@@ -143,11 +157,23 @@ class LockscreenWidgetService :
+         }
+ 
+         private fun refreshClockCover() {
+-            val show = launcherForeground || screensaverForeground
+-            instance?.let { s -> s.mainHandler.post { s.applyClockCover(show) } }
++            instance?.let { s -> s.mainHandler.post { s.applyClockCover(s.wantClockCover()) } }
++        }
++
++        private fun screenOffOrLocked(): Boolean {
++            val s = instance ?: return false
++            return try {
++                val power = s.getSystemService(android.os.PowerManager::class.java)
++                val keyguard = s.getSystemService(KeyguardManager::class.java)
++                !power.isInteractive || keyguard.isKeyguardLocked
++            } catch (_: Exception) {
++                false
++            }
+         }
+ 
+         private var launcherForeground = false
++        private var launcherStarted = false
++        private var homeScreenVisible = true
+         private var screensaverForeground = false
+ 
+         private const val MUDITA_AUDIO_PLAYER = "com.mudita.audio.player"
+@@ -207,7 +233,16 @@ class LockscreenWidgetService :
+                     maybeStartScreensaver()
+                 }
+                 Intent.ACTION_SCREEN_ON -> keyguardPossible = true
+-                Intent.ACTION_USER_PRESENT -> keyguardPossible = false
++                Intent.ACTION_USER_PRESENT -> {
++                    keyguardPossible = false
++                    // Unlocked into another app: drop the cover kept over the lock screen.
++                    mainHandler.postDelayed({
++                        if (!launcherStarted && launcherForeground) {
++                            launcherForeground = false
++                            applyClockCover(wantClockCover())
++                        }
++                    }, 1500)
++                }
+             }
+             evaluate()
+         }
+@@ -229,6 +264,16 @@ class LockscreenWidgetService :
+     override fun onServiceConnected() {
+         instance = this
+         prefs = PrefsManager(this)
++        if (android.os.Build.VERSION.SDK_INT >= 31) {
++            val listener = AudioManager.OnModeChangedListener {
++                mainHandler.post { applyClockCover(wantClockCover()) }
++            }
++            try {
++                getSystemService(AudioManager::class.java)
++                    .addOnModeChangedListener(mainExecutor, listener)
++                audioModeListener = listener
++            } catch (_: Exception) {}
++        }
+         savedStateController.performRestore(null)
+         lifecycleRegistry.currentState = Lifecycle.State.RESUMED
+         mediaScope = CoroutineScope(Dispatchers.Main + SupervisorJob()).also { scope ->
+@@ -256,7 +301,7 @@ class LockscreenWidgetService :
+         } catch (_: Exception) {
+             true
+         }
+-        applyClockCover(launcherForeground || screensaverForeground)
++        applyClockCover(wantClockCover())
+         evaluate()
+     }
+ 
+@@ -286,6 +331,12 @@ class LockscreenWidgetService :
+         try { unregisterReceiver(screenReceiver) } catch (_: Exception) {}
+         removeOverlay()
+         removeClockCover()
++        if (android.os.Build.VERSION.SDK_INT >= 31) {
++            audioModeListener?.let {
++                try { getSystemService(AudioManager::class.java).removeOnModeChangedListener(it) } catch (_: Exception) {}
++            }
++        }
++        audioModeListener = null
+         super.onDestroy()
+     }
+ 
+@@ -297,6 +348,14 @@ class LockscreenWidgetService :
+      * whole status bar is hidden anyway. The launcher shows its own clock, so the
+      * duplicate in the bar is just noise.
+      */
++    private fun wantClockCover(): Boolean =
++        !inCall() && (
++            (launcherForeground && homeScreenVisible) ||
++                (screensaverForeground && ::prefs.isInitialized && prefs.screensaverShowClock)
++            )
++
++    private var audioModeListener: AudioManager.OnModeChangedListener? = null
++
+     fun applyClockCover(show: Boolean) {
+         if (!::prefs.isInitialized) return
+         val want = show && prefs.hideStatusBarClock && !prefs.hideStatusBar && DeviceHelper.isMuditaKompakt()
+diff --git a/app/src/main/java/com/gezimos/katapult/ui/AllAppsScreen.kt b/app/src/main/java/com/gezimos/katapult/ui/AllAppsScreen.kt
+index 10d76ae..18a66f4 100644
+--- a/app/src/main/java/com/gezimos/katapult/ui/AllAppsScreen.kt
++++ b/app/src/main/java/com/gezimos/katapult/ui/AllAppsScreen.kt
+@@ -226,7 +226,12 @@ fun AllAppsScreen(viewModel: MainViewModel, iconPicker: ActivityResultLauncher<A
+                                     },
+                                     onLongClick = {
+                                         if (!viewModel.reorderMode) {
+-                                            viewModel.contextMenuApp = app
++                                            if (com.gezimos.katapult.util.AdbLock.isUnlocked(context)) {
++                                                viewModel.contextMenuApp = app
++                                            } else if (!app.isFolder) {
++                                                // ADB lock active: long press clears the badge.
++                                                viewModel.clearBadgeFor(app.packageName)
++                                            }
+                                         }
+                                     },
+                                 )
+diff --git a/app/src/main/java/com/gezimos/katapult/ui/HomeScreen.kt b/app/src/main/java/com/gezimos/katapult/ui/HomeScreen.kt
+index 54264b6..a8c9b0a 100644
+--- a/app/src/main/java/com/gezimos/katapult/ui/HomeScreen.kt
++++ b/app/src/main/java/com/gezimos/katapult/ui/HomeScreen.kt
+@@ -148,7 +148,10 @@ fun HomeScreen(
+ 
+     val handleSlotLongPress: (String) -> Unit = { slot ->
+         val pkg = viewModel.getShortcutPackage(slot)
+-        if (pkg == null) {
++        if (!com.gezimos.katapult.util.AdbLock.isUnlocked(context)) {
++            // ADB lock active: long press only clears the notification badge.
++            if (pkg != null && !pkg.startsWith(AppModel.FOLDER_PREFIX)) clearNotificationsFor(pkg)
++        } else if (pkg == null) {
+             pickerSlot = slot
+         } else when (viewModel.prefs.homeLongPressAction) {
+             PrefsManager.HOME_LONG_PRESS_EDIT -> pickerSlot = slot
+@@ -236,7 +239,9 @@ fun HomeScreen(
+                     .weight(1f)
+                     .pointerInput(Unit) {
+                         detectTapGestures(
+-                            onLongPress = { showMenu = true },
++                            onLongPress = {
++                                if (com.gezimos.katapult.util.AdbLock.isUnlocked(context)) showMenu = true
++                            },
+                             onDoubleTap = {
+                                 when (viewModel.prefs.doubleTapAction) {
+                                     PrefsManager.DOUBLE_TAP_BRIGHTNESS ->
+diff --git a/app/src/main/java/com/gezimos/katapult/util/AdbLock.kt b/app/src/main/java/com/gezimos/katapult/util/AdbLock.kt
+new file mode 100644
+index 0000000..e99bea3
+--- /dev/null
++++ b/app/src/main/java/com/gezimos/katapult/util/AdbLock.kt
+@@ -0,0 +1,18 @@
++package com.gezimos.katapult.util
++
++import android.content.Context
++import android.content.pm.PackageManager
++
++/**
++ * ADB lock: settings, the home long-press menu and app context menus only work
++ * while this app holds WRITE_SECURE_SETTINGS. That permission can only be
++ * granted or revoked over ADB, so changes require a computer:
++ *
++ *   unlock: adb shell pm grant  com.gezimos.katapult android.permission.WRITE_SECURE_SETTINGS
++ *   lock:   adb shell pm revoke com.gezimos.katapult android.permission.WRITE_SECURE_SETTINGS
++ */
++object AdbLock {
++    fun isUnlocked(context: Context): Boolean =
++        context.checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) ==
++            PackageManager.PERMISSION_GRANTED
++}
