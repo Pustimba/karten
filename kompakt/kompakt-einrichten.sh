@@ -42,6 +42,16 @@ echo
 
 echo "== 1. Apps entfernen"
 for p in "${ENTFERNEN[@]}"; do
+  case "$p" in
+    com.mudita.launcher|com.mudita.launcher2)
+      # Ohne Katapult wäre sonst kein Startbildschirm mehr da.
+      if ! installiert "$KATAPULT"; then
+        printf '  %-40s übersprungen (Katapult fehlt)\n' "$p"
+        continue
+      fi
+      adb shell cmd package set-home-activity "$KATAPULT/.MainActivity" >/dev/null 2>&1
+      ;;
+  esac
   if installiert "$p"; then
     printf '  %-40s ' "$p"
     adb shell pm uninstall --user 0 "$p" | tr -d '\r'
